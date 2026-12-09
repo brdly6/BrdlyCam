@@ -1,6 +1,7 @@
 import Foundation
 import AVFoundation
 import UIKit
+import VideoToolbox
 
 final class CameraManager: NSObject, ObservableObject {
     let session = AVCaptureSession()
@@ -8,15 +9,21 @@ final class CameraManager: NSObject, ObservableObject {
     private let videoOutput = AVCaptureVideoDataOutput()
 
     @Published var isAuthorized = false
+    @Published var cameraPosition: String = "back"
     @Published var lensPosition: String = "1x"
     @Published var resolutionPreset: String = "1080p60"
     @Published var flashLevel: Float = 0.0
     @Published var zoomFactor: CGFloat = 1.0
 
+    // Mantiene el mismo nombre para compatibilidad, pero ahora envía paquetes H.264 (Annex-B)
     var onJPEGFrameReady: ((Data) -> Void)?
+
     private var currentDevice: AVCaptureDevice?
-    private var lastFrameTime: CFTimeInterval = 0
-    private let minFrameInterval: CFTimeInterval = 1.0 / 30.0
+    private var compressionSession: VTCompressionSession?
+    private var encoderWidth: Int32 = 0
+    private var encoderHeight: Int32 = 0
+    private var needsKeyFrame = true
+    private var targetBitrate: Int = 5_000_000
 
     func configure() {
         switch AVCaptureDevice.authorizationStatus(for: .video) {
@@ -33,12 +40,26 @@ final class CameraManager: NSObject, ObservableObject {
         }
     }
 
+    func requestKeyFrame() {
+        sessionQueue.async {
+            self.needsKeyFrame = true
+        }
+    }
+
     private func setupSession() {
         sessionQueue.async {
+            self.invalidateEncoder()
             self.session.beginConfiguration()
-            self.session.sessionPreset = .hd1920x1080
 
-            guard let device = self.bestCameraDevice(for: self.lensPosition),
+            if self.resolutionPreset == "4k30", self.session.canSetSessionPreset(.hd4K3840x2160) {
+                self.session.sessionPreset = .hd4K3840x2160
+                self.targetBitrate = 10_000_000
+            } else {
+                self.session.sessionPreset = .hd1920x1080
+                self.targetBitrate = 5_000_000
+            }
+
+            guard let device = self.bestCameraDevice(for: self.lensPosition, position: self.cameraPosition),
                   let input = try? AVCaptureDeviceInput(device: device),
                   self.session.canAddInput(input) else {
                 self.session.commitConfiguration()
@@ -51,7 +72,7 @@ final class CameraManager: NSObject, ObservableObject {
 
             self.videoOutput.alwaysDiscardsLateVideoFrames = true
             self.videoOutput.videoSettings = [
-                kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA
+                kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_420YpCbCr8BiPlanarFullRange
             ]
             self.videoOutput.setSampleBufferDelegate(self, queue: self.sessionQueue)
 
@@ -61,21 +82,28 @@ final class CameraManager: NSObject, ObservableObject {
 
             if let connection = self.videoOutput.connection(with: .video) {
                 if connection.isVideoStabilizationSupported {
-                    connection.preferredVideoStabilizationMode = .cinematicExtended
+                    connection.preferredVideoStabilizationMode = .standard
                 }
                 connection.videoOrientation = .portrait
+                if connection.isVideoMirroringSupported {
+                    connection.isVideoMirrored = (self.cameraPosition == "front")
+                }
             }
 
-            self.applyFrameRate(30)
+            self.applyFrameRate(self.resolutionPreset == "1080p60" ? 60 : 30)
             self.session.commitConfiguration()
 
             if !self.session.isRunning {
                 self.session.startRunning()
             }
+            self.needsKeyFrame = true
         }
     }
 
-    private func bestCameraDevice(for lens: String) -> AVCaptureDevice? {
+    private func bestCameraDevice(for lens: String, position: String) -> AVCaptureDevice? {
+        if position == "front" {
+            return AVCaptureDevice.default(.builtInWideAngleCamera, for: .video, position: .front)
+        }
         if lens == "0.5x",
            let ultraWide = AVCaptureDevice.default(.builtInUltraWideCamera, for: .video, position: .back) {
             return ultraWide
@@ -88,39 +116,163 @@ final class CameraManager: NSObject, ObservableObject {
         do {
             try device.lockForConfiguration()
             let duration = CMTimeMake(value: 1, timescale: Int32(fps))
-            device.activeVideoMinFrameDuration = duration
-            device.activeVideoMaxFrameDuration = duration
+            let supported = device.activeFormat.videoSupportedFrameRateRanges.contains {
+                $0.minFrameRate <= fps && fps <= $0.maxFrameRate
+            }
+            if supported {
+                device.activeVideoMinFrameDuration = duration
+                device.activeVideoMaxFrameDuration = duration
+            }
             device.unlockForConfiguration()
         } catch {}
     }
 
-    func applyCommand(_ dict: [String: Any]) {
-        sessionQueue.async {
-            if let lens = dict["lens"] as? String, lens != self.lensPosition {
-                DispatchQueue.main.async { self.lensPosition = lens }
-                self.setupSession()
+    private func invalidateEncoder() {
+        if let comp = compressionSession {
+            VTCompressionSessionInvalidate(comp)
+            compressionSession = nil
+        }
+        encoderWidth = 0
+        encoderHeight = 0
+    }
+
+    private func ensureEncoder(width: Int32, height: Int32) {
+        if compressionSession != nil && encoderWidth == width && encoderHeight == height {
+            return
+        }
+        invalidateEncoder()
+
+        var newSession: VTCompressionSession?
+        let status = VTCompressionSessionCreate(
+            allocator: nil,
+            width: width,
+            height: height,
+            codecType: kCMVideoCodecType_H264,
+            encoderSpecification: nil,
+            imageBufferAttributes: nil,
+            compressedDataAllocator: nil,
+            outputCallback: h264OutputCallback,
+            refcon: Unmanaged.passUnretained(self).toOpaque(),
+            compressionSessionOut: &newSession
+        )
+
+        guard status == noErr, let comp = newSession else { return }
+
+        VTSessionSetProperty(comp, key: kVTCompressionPropertyKey_RealTime, value: kCFBooleanTrue)
+        VTSessionSetProperty(comp, key: kVTCompressionPropertyKey_ProfileLevel, value: kVTProfileLevel_H264_Baseline_AutoLevel)
+        VTSessionSetProperty(comp, key: kVTCompressionPropertyKey_AllowFrameReordering, value: kCFBooleanFalse)
+        VTSessionSetProperty(comp, key: kVTCompressionPropertyKey_MaxKeyFrameInterval, value: 30 as CFNumber)
+        VTSessionSetProperty(comp, key: kVTCompressionPropertyKey_AverageBitRate, value: targetBitrate as CFNumber)
+        VTCompressionSessionPrepareToEncodeFrames(comp)
+
+        self.compressionSession = comp
+        self.encoderWidth = width
+        self.encoderHeight = height
+        self.needsKeyFrame = true
+    }
+
+    fileprivate func handleEncodedSampleBuffer(_ sampleBuffer: CMSampleBuffer) {
+        guard CMSampleBufferDataIsReady(sampleBuffer) else { return }
+
+        var isKeyFrame = false
+        if let attachments = CMSampleBufferGetSampleAttachmentsArray(sampleBuffer, createIfNecessary: false) as? [[CFString: Any]],
+           let first = attachments.first {
+            let notSync = (first[kCMSampleAttachmentKey_NotSync] as? Bool) ?? false
+            isKeyFrame = !notSync
+        }
+
+        let startCode: [UInt8] = [0x00, 0x00, 0x00, 0x01]
+        var annexB = Data()
+
+        if isKeyFrame, let formatDesc = CMSampleBufferGetFormatDescription(sampleBuffer) {
+            var spsPtr: UnsafePointer<UInt8>?
+            var spsSize = 0
+            var spsCount = 0
+            if CMVideoFormatDescriptionGetH264ParameterSetAtIndex(
+                formatDesc,
+                parameterSetIndex: 0,
+                parameterSetPointerOut: &spsPtr,
+                parameterSetSizeOut: &spsSize,
+                parameterSetCountOut: &spsCount,
+                nalUnitHeaderLengthOut: nil
+            ) == noErr, let sps = spsPtr {
+                annexB.append(contentsOf: startCode)
+                annexB.append(sps, count: spsSize)
             }
 
-            if let res = dict["resolution"] as? String {
-                self.session.beginConfiguration()
-                switch res {
-                case "4k30":
-                    if self.session.canSetSessionPreset(.hd4K3840x2160) {
-                        self.session.sessionPreset = .hd4K3840x2160
-                    }
-                    self.applyFrameRate(30)
-                case "1080p60":
-                    if self.session.canSetSessionPreset(.hd1920x1080) {
-                        self.session.sessionPreset = .hd1920x1080
-                    }
-                    self.applyFrameRate(60)
-                default:
-                    if self.session.canSetSessionPreset(.hd1920x1080) {
-                        self.session.sessionPreset = .hd1920x1080
-                    }
-                    self.applyFrameRate(30)
-                }
-                self.session.commitConfiguration()
+            var ppsPtr: UnsafePointer<UInt8>?
+            var ppsSize = 0
+            var ppsCount = 0
+            if CMVideoFormatDescriptionGetH264ParameterSetAtIndex(
+                formatDesc,
+                parameterSetIndex: 1,
+                parameterSetPointerOut: &ppsPtr,
+                parameterSetSizeOut: &ppsSize,
+                parameterSetCountOut: &ppsCount,
+                nalUnitHeaderLengthOut: nil
+            ) == noErr, let pps = ppsPtr {
+                annexB.append(contentsOf: startCode)
+                annexB.append(pps, count: ppsSize)
+            }
+        }
+
+        guard let blockBuffer = CMSampleBufferGetDataBuffer(sampleBuffer) else { return }
+        var lengthAtOffset = 0
+        var totalLength = 0
+        var dataPointer: UnsafeMutablePointer<Int8>?
+        guard CMBlockBufferGetDataPointer(
+            blockBuffer,
+            atOffset: 0,
+            lengthAtOffsetOut: &lengthAtOffset,
+            totalLengthOut: &totalLength,
+            dataPointerOut: &dataPointer
+        ) == kCMBlockBufferNoErr, let ptr = dataPointer else { return }
+
+        var offset = 0
+        let avccHeaderLength = 4
+        while offset <= totalLength - avccHeaderLength {
+            var naluLength: UInt32 = 0
+            memcpy(&naluLength, ptr.advanced(by: offset), avccHeaderLength)
+            naluLength = CFSwapInt32BigToHost(naluLength)
+            offset += avccHeaderLength
+            let len = Int(naluLength)
+            if len > 0 && offset + len <= totalLength {
+                annexB.append(contentsOf: startCode)
+                annexB.append(Data(bytes: ptr.advanced(by: offset), count: len))
+            }
+            offset += len
+        }
+
+        if !annexB.isEmpty {
+            onJPEGFrameReady?(annexB)
+        }
+    }
+
+    func applyCommand(_ dict: [String: Any]) {
+        sessionQueue.async {
+            var needsReconfigure = false
+
+            if let pos = dict["cameraPosition"] as? String, pos != self.cameraPosition {
+                self.cameraPosition = pos
+                DispatchQueue.main.async { self.cameraPosition = pos }
+                needsReconfigure = true
+            }
+
+            if let lens = dict["lens"] as? String, lens != self.lensPosition {
+                self.lensPosition = lens
+                DispatchQueue.main.async { self.lensPosition = lens }
+                needsReconfigure = true
+            }
+
+            if let res = dict["resolution"] as? String, res != self.resolutionPreset {
+                self.resolutionPreset = res
+                DispatchQueue.main.async { self.resolutionPreset = res }
+                needsReconfigure = true
+            }
+
+            if needsReconfigure {
+                self.setupSession()
+                return
             }
 
             guard let device = self.currentDevice else { return }
@@ -185,19 +337,45 @@ final class CameraManager: NSObject, ObservableObject {
     }
 }
 
+private func h264OutputCallback(
+    outputCallbackRefCon: UnsafeMutableRawPointer?,
+    sourceFrameRefCon: UnsafeMutableRawPointer?,
+    status: OSStatus,
+    infoFlags: VTEncodeInfoFlags,
+    sampleBuffer: CMSampleBuffer?
+) {
+    guard status == noErr,
+          let refCon = outputCallbackRefCon,
+          let sampleBuffer = sampleBuffer else { return }
+    let manager = Unmanaged<CameraManager>.fromOpaque(refCon).takeUnretainedValue()
+    manager.handleEncodedSampleBuffer(sampleBuffer)
+}
+
 extension CameraManager: AVCaptureVideoDataOutputSampleBufferDelegate {
     func captureOutput(_ output: AVCaptureOutput, didOutput sampleBuffer: CMSampleBuffer, from connection: AVCaptureConnection) {
-        let now = CACurrentMediaTime()
-        if now - lastFrameTime < minFrameInterval { return }
-        lastFrameTime = now
-
         guard let pixelBuffer = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
-        let ciImage = CIImage(cvPixelBuffer: pixelBuffer)
-        let context = CIContext(options: [.useSoftwareRenderer: false])
-        guard let cgImage = context.createCGImage(ciImage, from: ciImage.extent) else { return }
-        let uiImage = UIImage(cgImage: cgImage, scale: 1.0, orientation: .right)
-        if let jpegData = uiImage.jpegData(compressionQuality: 0.72) {
-            onJPEGFrameReady?(jpegData)
+        let width = Int32(CVPixelBufferGetWidth(pixelBuffer))
+        let height = Int32(CVPixelBufferGetHeight(pixelBuffer))
+        ensureEncoder(width: width, height: height)
+
+        guard let comp = compressionSession else { return }
+        let pts = CMSampleBufferGetPresentationTimeStamp(sampleBuffer)
+        let duration = CMSampleBufferGetDuration(sampleBuffer)
+
+        var frameProperties: CFDictionary? = nil
+        if needsKeyFrame {
+            frameProperties = [kVTEncodeFrameOptionKey_ForceKeyFrame: true] as CFDictionary
+            needsKeyFrame = false
         }
+
+        VTCompressionSessionEncodeFrame(
+            comp,
+            imageBuffer: pixelBuffer,
+            presentationTimeStamp: pts,
+            duration: duration,
+            frameProperties: frameProperties,
+            sourceFrameRefcon: nil,
+            infoFlagsOut: nil
+        )
     }
 }
