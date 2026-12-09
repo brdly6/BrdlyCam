@@ -59,9 +59,16 @@ final class CameraManager: NSObject, ObservableObject {
                 self.targetBitrate = 5_000_000
             }
 
-            guard let device = self.bestCameraDevice(for: self.lensPosition, position: self.cameraPosition),
-                  let input = try? AVCaptureDeviceInput(device: device),
-                  self.session.canAddInput(input) else {
+           guard let device = self.bestCameraDevice(for: self.lensPosition, position: self.cameraPosition),
+                  let input = try? AVCaptureDeviceInput(device: device) else {
+                self.session.commitConfiguration()
+                return
+            }
+
+            self.session.inputs.forEach { self.session.removeInput($0) }
+            if self.session.canAddInput(input) {
+                self.session.addInput(input)
+            } else {
                 self.session.commitConfiguration()
                 return
             }
