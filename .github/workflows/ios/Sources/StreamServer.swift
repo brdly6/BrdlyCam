@@ -20,7 +20,11 @@ final class StreamServer: ObservableObject {
     func start(port: UInt16 = 8765) {
         guard listener == nil, let nwPort = NWEndpoint.Port(rawValue: port) else { return }
         do {
-            let newListener = try NWListener(using: .tcp, on: nwPort)
+            let tcpOptions = NWProtocolTCP.Options()
+            tcpOptions.noDelay = true
+            let params = NWParameters(tls: nil, tcp: tcpOptions)
+
+            let newListener = try NWListener(using: params, on: nwPort)
             newListener.stateUpdateHandler = { state in
                 DispatchQueue.main.async {
                     self.isRunning = (state == .ready)
@@ -46,6 +50,7 @@ final class StreamServer: ObservableObject {
                 self.queue.async {
                     self.connections.append(connection)
                     DispatchQueue.main.async { self.clientCount = self.connections.count }
+                    self.cameraManager?.requestKeyFrame()
                 }
                 self.receiveCommand(on: connection)
             case .failed, .cancelled:
@@ -78,11 +83,12 @@ final class StreamServer: ObservableObject {
         }
     }
 
-    private func broadcastFrame(_ jpegData: Data) {
+    private func broadcastFrame(_ h264Data: Data) {
         queue.async {
-            var length = UInt32(jpegData.count).bigEndian
+            guard !self.connections.isEmpty else { return }
+            var length = UInt32(h264Data.count).bigEndian
             var packet = Data(bytes: &length, count: MemoryLayout<UInt32>.size)
-            packet.append(jpegData)
+            packet.append(h264Data)
 
             for conn in self.connections {
                 conn.send(content: packet, completion: .contentProcessed({ _ in }))
