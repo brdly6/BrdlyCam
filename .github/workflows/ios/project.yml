@@ -1,0 +1,23 @@
+name: BrdlyCam
+options:
+  bundleIdPrefix: com.brdly
+  deploymentTarget:
+    iOS: "16.0"
+targets:
+  BrdlyCam:
+    type: application
+    platform: iOS
+    sources:
+      - path: Sources
+      - path: Assets.xcassets
+    info:
+      path: Info.plist
+      properties:
+        CFBundleDisplayName: BrdlyCam
+        UILaunchScreen: {}
+        NSCameraUsageDescription: "BrdlyCam necesita acceso a la cámara para transmitir video y controlar la luz."
+        NSLocalNetworkUsageDescription: "BrdlyCam usa la red local o conexión USB para enviar video y recibir controles de BrdlyCam Studio."
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.brdly.cam
+        SWIFT_VERSION: "5.9"
