@@ -1,0 +1,82 @@
+workflows:
+  ios-unsigned-build:
+    name: Build BrdlyCam iOS (Unsigned)
+    max_build_duration: 30
+    instance_type: mac_mini_m2
+    scripts:
+      - name: Instalar XcodeGen y Pillow
+        script: |
+          brew install xcodegen
+          python3 -m pip install --upgrade pip pillow
+
+      - name: Generar AppIcon desde logo_original.png
+        script: |
+          mkdir -p .github/workflows/ios/Assets.xcassets/AppIcon.appiconset
+          python3 - << 'EOF'
+          from PIL import Image
+
+          src = Image.open("assets/logo_original.png").convert("RGBA")
+          gray = src.convert("L")
+          mask = gray.point(lambda p: 255 if p < 245 else 0)
+          bbox = mask.getbbox()
+          cropped = src.crop(bbox) if bbox else src
+
+          size = 1024
+          canvas = Image.new("RGBA", (size, size), (248, 245, 240, 255))
+          max_side = int(size * 0.78)
+          ratio = min(max_side / cropped.width, max_side / cropped.height)
+          new_w = max(1, int(cropped.width * ratio))
+          new_h = max(1, int(cropped.height * ratio))
+          resized = cropped.resize((new_w, new_h), Image.Resampling.LANCZOS)
+
+          px = resized.getdata()
+          clean_pixels = [
+              (r, g, b, 0) if (r > 245 and g > 245 and b > 245) else (r, g, b, a)
+              for r, g, b, a in px
+          ]
+          resized.putdata(clean_pixels)
+
+          offset = ((size - new_w) // 2, (size - new_h) // 2)
+          canvas.paste(resized, offset, resized)
+          canvas.convert("RGB").save(".github/workflows/ios/Assets.xcassets/AppIcon.appiconset/AppIcon-1024.png", "PNG")
+          EOF
+
+          cat << 'JSON' > .github/workflows/ios/Assets.xcassets/AppIcon.appiconset/Contents.json
+          {
+            "images": [
+              {
+                "filename": "AppIcon-1024.png",
+                "idiom": "universal",
+                "platform": "ios",
+                "size": "1024x1024"
+              }
+            ],
+            "info": {
+              "author": "xcode",
+              "version": 1
+            }
+          }
+          JSON
+
+      - name: Generar proyecto Xcode y compilar IPA sin firmar
+        script: |
+          cd .github/workflows/ios
+          xcodegen generate
+          xcodebuild \
+            -project BrdlyCam.xcodeproj \
+            -scheme BrdlyCam \
+            -configuration Release \
+            -sdk iphoneos \
+            -derivedDataPath build/DerivedData \
+            CODE_SIGN_IDENTITY="" \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGNING_ALLOWED=NO \
+            build
+
+          mkdir -p build/ipa/Payload
+          cp -R build/DerivedData/Build/Products/Release-iphoneos/BrdlyCam.app build/ipa/Payload/
+          cd build/ipa
+          zip -r ../../BrdlyCam-unsigned.ipa Payload
+
+    artifacts:
+      - .github/workflows/ios/BrdlyCam-unsigned.ipa
