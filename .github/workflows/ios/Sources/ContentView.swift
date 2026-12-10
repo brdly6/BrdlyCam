@@ -1,5 +1,6 @@
 import SwiftUI
 import AVFoundation
+import UIKit
 
 struct CameraPreviewView: UIViewRepresentable {
     let session: AVCaptureSession
@@ -60,6 +61,12 @@ struct ContentView: View {
 
                 Spacer()
             }
+        }
+        .onAppear {
+            UIApplication.shared.isIdleTimerDisabled = true
+        }
+        .onDisappear {
+            UIApplication.shared.isIdleTimerDisabled = false
         }
     }
 }
